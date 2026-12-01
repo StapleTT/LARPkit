@@ -29,7 +29,8 @@ usage() {
 ${B}${PROG}${R} ${D}v${VERSION}${R} - scoped ARP blackhole for named hosts
 
 ${B}USAGE${R}
-  sudo ${PROG} [options] <target_ip> [<target_ip> ...]
+  sudo ${PROG} [options] <target_ip|ip-range> [<target_ip|ip-range> ...]
+                        ${D}ip-range = A.B.C.D-E, scanned for live hosts first${R}
   sudo ${PROG} [options] --all
 
 ${B}OPTIONS${R}
@@ -56,6 +57,7 @@ ${B}DESCRIPTION${R}
 ${B}EXAMPLES${R}
   sudo ${PROG} 172.16.0.61
   sudo ${PROG} 172.16.0.61 172.16.0.62 172.16.0.70
+  sudo ${PROG} 192.168.1.100-255      ${D}(scans range, targets live hosts only)${R}
   sudo ${PROG} -g 172.16.0.1 -t 2 172.16.0.61
   sudo ${PROG} --all
   sudo ${PROG} -i eth0 --all 172.16.0.99
@@ -69,6 +71,33 @@ USAGE
 # ---------- arguments ----------
 GW_OVERRIDE="" IFACE_OVERRIDE="" INTERVAL="1.5" ALL=0 KEEP_SSH=0 TRACK=""
 TARGETS=()
+
+RANGES=()
+# add_target TOKEN - record a single IP, or a last-octet range A.B.C.D-E for
+# later live-host scanning (so a range targets only hosts that are actually up).
+add_target() {
+  local tok=$1
+  if [[ $tok =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.)([0-9]{1,3})-([0-9]{1,3})$ ]]; then
+    local lo=${BASH_REMATCH[2]} hi=${BASH_REMATCH[3]}
+    { [ "$lo" -le 255 ] && [ "$hi" -le 255 ] && [ "$lo" -le "$hi" ]; } \
+      || die "invalid IP range: $tok"
+    RANGES+=("${BASH_REMATCH[1]} $lo $hi")
+  else
+    TARGETS+=("$tok")
+  fi
+}
+
+# scan_range PREFIX LO HI - parallel ping sweep; echo the IPs that answered.
+scan_range() {
+  local prefix=$1 lo=$2 hi=$3 i tmp
+  tmp=$(mktemp) || die "mktemp failed"
+  for ((i = lo; i <= hi; i++)); do
+    ( ping -c1 -W1 "$prefix$i" >/dev/null 2>&1 && echo "$prefix$i" ) >>"$tmp" &
+  done
+  wait
+  sort -t. -k4,4n "$tmp"
+  rm -f "$tmp"
+}
 while [ $# -gt 0 ]; do
   case "$1" in
     -g|--gateway)  GW_OVERRIDE="${2:?missing gateway IP}"; shift 2 ;;
@@ -81,7 +110,7 @@ while [ $# -gt 0 ]; do
     -h|--help)     usage; exit 0 ;;
     -V|--version)  echo "$PROG $VERSION"; exit 0 ;;
     -*)            die "unknown option: $1 (try --help)" ;;
-    *)             TARGETS+=("$1"); shift ;;
+    *)             add_target "$1"; shift ;;
   esac
 done
 
@@ -89,7 +118,8 @@ done
 [ "$EUID" -eq 0 ]                      || { warn "this needs root"; usage; exit 1; }
 command -v ip      >/dev/null 2>&1     || die "'ip' (iproute2) not found"
 command -v python3 >/dev/null 2>&1     || die "'python3' not found"
-[ "${#TARGETS[@]}" -gt 0 ] || [ "$ALL" -eq 1 ] || die "no target IPs given (try --help)"
+[ "${#TARGETS[@]}" -gt 0 ] || [ "${#RANGES[@]}" -gt 0 ] || [ "$ALL" -eq 1 ] \
+  || die "no target IPs given (try --help)"
 
 # ---------- detect interface + gateway from the actual off-subnet route ----------
 read -r IFACE GW_DETECTED < <(ip -o route get 8.8.8.8 2>/dev/null | awk '{
@@ -218,6 +248,24 @@ EXCLUDES=("$GW")
 # tracking is on by default under --all, off otherwise unless -T/--track given
 [ -z "$TRACK" ] && TRACK=$ALL
 
+# ---------- expand any IP ranges to live hosts only ----------
+# A range targets just the addresses that answer a ping, not every IP in it,
+# minus the gateway and this machine.
+for r in "${RANGES[@]}"; do
+  read -r prefix lo hi <<<"$r"
+  info "scanning range $B${prefix}${lo}-${hi}$R for live hosts ..."
+  mapfile -t FOUND < <(
+    scan_range "$prefix" "$lo" "$hi" \
+      | grep -vxF -f <(printf '%s\n' "${EXCLUDES[@]}")
+  )
+  if [ "${#FOUND[@]}" -eq 0 ]; then
+    warn "no live hosts in ${prefix}${lo}-${hi}"
+    continue
+  fi
+  TARGETS+=("${FOUND[@]}")
+  info "range added $B${#FOUND[@]}$R live host(s): ${FOUND[*]}"
+done
+
 if [ "$ALL" -eq 1 ]; then
   command -v nmap >/dev/null 2>&1 || die "--all needs 'nmap'; install it first"
   [ -n "$CIDR" ] || die "no IPv4 address on $IFACE; cannot auto-discover"
@@ -277,6 +325,8 @@ if [ "$TRACK" -eq 1 ]; then
     done
   fi
 fi
+
+[ "${#TARGETS[@]}" -gt 0 ] || die "no live targets to act on (ranges found no hosts?)"
 
 info "interface $B$IFACE$R  gateway $B$GW$R  targets $B${#TARGETS[@]}$R  interval ${B}${INTERVAL}s$R"
 
